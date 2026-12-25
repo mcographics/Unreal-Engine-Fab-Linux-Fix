@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+dist/
+*.rpm
+*.tar.gz
+*.log

@@ -1,0 +1,20 @@
+name: Launcher tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check shell syntax
+        run: bash -n install.sh && bash -n uninstall.sh && bash -n diagnose.sh && bash -n packaging/make-source.sh && bash -n packaging/rpm/build-rpm.sh
+      - name: Functional tests
+        run: python3 tests/test_launcher.py
+      - name: Build source archive
+        run: ./packaging/make-source.sh
+      - name: Verify archive
+        run: tar -tzf dist/unreal-engine-fab-linux-fix-0.1.0-alpha.tar.gz

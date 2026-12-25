@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Managed launcher: unreal-fab-linux-fix
+"""User-scoped launcher for the UE 5.6.1 CEF 128 workaround."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+VERSION = "0.1.0-alpha"
+MARK = "unreal-fab-linux-fix/v1"
+CEF = "128.4.13+ge76af7e+chromium-128.0.6613.138"
+DESKTOP_NAME = "unreal-fab-linux-fix.desktop"
+OVERRIDE = "-ini:Engine:[ConsoleVariables]:r.CEFGPUAcceleration="
+HOME = Path.home()
+BIN = HOME / ".local/bin/unreal-fab-fix"
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "unreal-fab-linux-fix/config.json"
+APPS = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share") / "applications"
+
+
+class FixError(Exception):
+    pass
+
+
+def require_user():
+    if platform.system() != "Linux":
+        raise FixError("This package supports Linux only.")
+    if os.geteuid() == 0:
+        raise FixError("Run as your normal desktop user, not root or sudo.")
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def atomic_write(path, data, mode):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".ue-fab-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def present(path):
+    return os.path.lexists(path)
+
+
+def read_regular(path):
+    if path.is_symlink() or not path.is_file():
+        raise FixError(f"Not a regular, non-symlink file: {path}")
+    return path.read_bytes()
+
+
+def settings():
+    if not present(CONFIG):
+        return None
+    try:
+        c = json.loads(read_regular(CONFIG))
+        if not isinstance(c, dict) or c.get("managed_by") != MARK:
+            raise ValueError("unrecognized marker")
+        if not isinstance(c.get("engine"), str) or c.get("gpu") not in (0, 1):
+            raise ValueError("invalid settings")
+        if not isinstance(c.get("desktop_files"), dict):
+            raise ValueError("invalid desktop file records")
+        return c
+    except (ValueError, TypeError, OSError) as e:
+        raise FixError(f"Cannot safely read {CONFIG}: {e}") from e
+
+
+def validate_engine(value):
+    # Deliberately do not resolve a space-free bind mount to its backing path.
+    root = Path(os.path.abspath(os.path.expanduser(os.fspath(value))))
+    editor = root / "Engine/Binaries/Linux/UnrealEditor"
+    lib = root / "Engine/Binaries/ThirdParty/CEF3/Linux" / CEF / "libcef.so"
+    build = root / "Engine/Build/Build.version"
+    if not editor.is_file() or not os.access(editor, os.X_OK):
+        raise FixError(f"Editor missing or not executable: {editor}")
+    if not lib.is_file() or not os.access(lib, os.R_OK):
+        raise FixError(f"Expected CEF 128 library missing: {lib}")
+    try:
+        version = json.loads(build.read_text())
+        if tuple(version.get(k) for k in ("MajorVersion", "MinorVersion", "PatchVersion")) != (5, 6, 1):
+            raise ValueError("only 5.6.1 is supported in this alpha")
+    except (OSError, ValueError, AttributeError) as e:
+        raise FixError(f"Cannot validate UE version in {build}: {e}") from e
+    if re.search(r"[\s:]", str(lib)):
+        raise FixError("CEF path contains whitespace or a colon; LD_PRELOAD cannot escape these. "
+                       "Use an existing space-free mount or bind mount, e.g. /opt/UE_5.6.1.")
+    for p in (editor, lib):
+        with p.open("rb") as f:
+            header = f.read(20)
+        if len(header) != 20 or header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
+            raise FixError(f"Expected x86-64 Linux ELF: {p}")
+    return root, editor, lib
+
+
+def detect():
+    candidates = [Path("/opt/UE_5.6.1"), HOME / "UnrealEngine/UE_5.6.1",
+                  HOME / "UnrealEngine-5.6.1", HOME / "UE_5.6.1"]
+    matches = []
+    for c in candidates:
+        try:
+            validate_engine(c)
+        except (FixError, OSError):
+            continue
+        if not any(c.samefile(m) for m in matches):
+            matches.append(c)
+    if len(matches) == 1:
+        return str(matches[0])
+    if not matches:
+        raise FixError("No supported installation detected; specify --engine /space-free/path.")
+    raise FixError("Multiple installations detected; specify --engine explicitly: " + ", ".join(map(str,matches)))
+
+
+def executable_path():
+    return Path(os.path.abspath(sys.argv[0]))
+
+
+def desktop_dir():
+    try:
+        value = subprocess.check_output(["xdg-user-dir", "DESKTOP"], text=True, stderr=subprocess.DEVNULL).strip()
+        p = Path(value)
+        if value and p.is_absolute() and p != HOME:
+            return p
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return HOME / "Desktop"
+
+
+def desktop_value(s):
+    # Keep generated Desktop Entry syntax unambiguous, fail rather than misquote.
+    if any(ord(c) < 32 or ord(c) == 127 for c in s):
+        raise FixError("Control characters in desktop path are unsupported.")
+    return s.replace("\\", "\\\\")
+
+
+def desktop_exec(path):
+    s = str(path)
+    if any(c in s for c in ('"', '\\', '$', '`')) or any(ord(c) < 32 or ord(c) == 127 for c in s):
+        raise FixError("Unsupported character in launcher path for a desktop entry.")
+    return '"' + s.replace("%", "%%") + '"'
+
+
+def desktop_bytes(command, engine):
+    icon = engine / "Engine/Source/Runtime/Launch/Resources/Linux/UnrealEngine.png"
+    icon_value = str(icon) if icon.is_file() else "applications-development"
+    return ("[Desktop Entry]\nType=Application\nName=Unreal Engine 5.6.1 (Fab Fix)\n"
+            "Comment=Launch Unreal Engine with the Fab CEF compatibility workaround\n"
+            f"Exec={desktop_exec(command)} launch %f\n"
+            f"Icon={desktop_value(icon_value)}\nTerminal=false\nCategories=Development;\n"
+            "X-Unreal-Fab-Fix-Managed=true\n").encode()
+
+
+def check_managed(path, old_hash):
+    if present(path) and (not old_hash or digest(read_regular(path)) != old_hash):
+        raise FixError(f"Refusing to overwrite an unrelated or modified file: {path}")
+
+
+def configured(args, command, install_binary=False):
+    c = settings()
+    chosen = args.engine or (c["engine"] if c else None) or detect()
+    engine, _, _ = validate_engine(chosen)
+    gpu = int(args.gpu == "on") if args.gpu else (c["gpu"] if c else 0)
+    old = c.get("desktop_files", {}) if c else {}
+    desktop = {str(APPS / DESKTOP_NAME): desktop_bytes(command, engine)}
+    # Retain the desktop copy when reconfiguring an existing install.
+    desk = desktop_dir() / DESKTOP_NAME
+    if args.desktop or str(desk) in old:
+        desktop[str(desk)] = desktop_bytes(command, engine)
+    for name in desktop:
+        check_managed(Path(name), old.get(name))
+    if c and c.get("binary_hash") and not install_binary and command != BIN:
+        raise FixError("A user-installed launcher exists. Uninstall it before switching installation methods.")
+    if c and not c.get("binary_hash") and install_binary:
+        raise FixError("A configured external launcher exists. Uninstall its user configuration first.")
+    writes = []
+    if install_binary:
+        source = read_regular(executable_path())
+        check_managed(BIN, c.get("binary_hash") if c else None)
+        writes.append((BIN, source, 0o755))
+    # Carry forward tracked entries that may live in an old XDG location.
+    new = dict(old)
+    for name, data in desktop.items():
+        p = Path(name)
+        writes.append((p, data, 0o755 if p == desk else 0o644))
+        new[name] = digest(data)
+    binary_hash = digest(source) if install_binary else (c.get("binary_hash") if c else None)
+    record = {"managed_by": MARK, "engine": str(engine), "gpu": gpu,
+              "desktop_files": new, "binary_hash": binary_hash}
+    writes.append((CONFIG, (json.dumps(record, indent=2) + "\n").encode(), 0o600))
+    # Save in-memory snapshots; restore previous files if a write raises.
+    saved = []
+    try:
+        for path, data, mode in writes:
+            prior = (read_regular(path), path.stat().st_mode & 0o777) if present(path) else None
+            saved.append((path, prior))
+            atomic_write(path, data, mode)
+    except OSError:
+        for path, prior in reversed(saved):
+            try:
+                if prior is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    atomic_write(path, *prior)
+            except OSError as rollback_error:
+                print(f"Rollback warning for {path}: {rollback_error}", file=sys.stderr)
+        raise
+    print(f"Configured UE 5.6.1: {engine}\nCEF GPU acceleration: {gpu}\n"
+          f"Application launcher: {APPS / DESKTOP_NAME}")
+    if args.desktop:
+        print(f"Desktop shortcut: {desk}")
+    if install_binary:
+        print(f"Command: {BIN} launch")
+
+
+def uninstall():
+    c = settings()
+    if not c:
+        print("No user configuration found; nothing removed.")
+        return
+    kept = []
+    files = dict(c["desktop_files"])
+    # A record may contain an old XDG location; never remove arbitrary paths.
+    for name, h in list(files.items()):
+        p = Path(name)
+        if not p.is_absolute() or p.name != DESKTOP_NAME or not isinstance(h, str):
+            raise FixError("Invalid managed desktop record; inspect configuration manually.")
+        if present(p):
+            try:
+                matches = digest(read_regular(p)) == h
+            except (FixError, OSError):
+                matches = False
+            if not matches:
+                kept.append(str(p))
+                continue
+            p.unlink()
+            print(f"Removed {p}")
+    if c.get("binary_hash") and present(BIN):
+        try:
+            matches = digest(read_regular(BIN)) == c["binary_hash"]
+        except (FixError, OSError):
+            matches = False
+        if matches:
+            BIN.unlink()
+            print(f"Removed {BIN}")
+        else:
+            kept.append(str(BIN))
+    if kept:
+        print("Preserved modified files:", *kept, sep="\n  ", file=sys.stderr)
+    CONFIG.unlink()
+    print("Removed user configuration. Unreal Engine, games and original shortcuts were untouched.")
+
+
+def resolve_launch(args):
+    c = settings()
+    chosen = args.engine or (c["engine"] if c else None) or detect()
+    root, editor, lib = validate_engine(chosen)
+    gpu = int(args.gpu == "on") if args.gpu else (c["gpu"] if c else 0)
+    return root, editor, lib, gpu
+
+
+def launch(args, forwarded):
+    _, editor, lib, gpu = resolve_launch(args)
+    # Match the user-verified command, scoped to this process tree.
+    # Do not merge arbitrary inherited preloads; refuse to silently override them.
+    inherited = os.environ.get("LD_PRELOAD", "").strip()
+    if inherited and inherited != str(lib):
+        raise FixError("Existing LD_PRELOAD detected. Unset it before using this launcher.")
+    if any(x.lower().startswith(OVERRIDE.lower()) for x in forwarded):
+        raise FixError("Use --gpu on/off instead of a conflicting CEF override.")
+    command = [str(editor), OVERRIDE + str(gpu), *forwarded]
+    if args.dry_run:
+        print("LD_PRELOAD=" + shlex.quote(str(lib)))
+        print(shlex.join(command))
+        return
+    env = os.environ.copy()
+    env["LD_PRELOAD"] = str(lib)
+    os.execve(str(editor), command, env)
+
+
+def diagnose(args):
+    root, editor, lib, gpu = resolve_launch(args)
+    print("Package:", VERSION)
+    print("Engine:", root)
+    print("Editor:", editor)
+    print("CEF:", lib)
+    print("GPU setting:", gpu)
+    print("Architecture:", platform.machine())
+    print("GLIBC:", " ".join(platform.libc_ver()))
+    print("External resolution:", end=" ")
+    try:
+        import socket
+        # No authentication, telemetry, or account data is collected.
+        socket.getaddrinfo("www.fab.com", 443)
+        print("OK")
+    except OSError as e:
+        print("FAILED:", e)
+    print("Note: system DNS success does not prove embedded CEF DNS works.")
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--version", action="version", version=VERSION)
+    sub = p.add_subparsers(dest="action", required=True)
+    for name in ("install", "configure", "launch", "diagnose"):
+        s = sub.add_parser(name)
+        s.add_argument("--engine", metavar="PATH")
+        s.add_argument("--gpu", choices=("on", "off"))
+        if name in ("install", "configure"):
+            s.add_argument("--desktop", action="store_true", help="also add a separate desktop shortcut")
+        if name == "launch":
+            s.add_argument("--dry-run", action="store_true")
+    sub.add_parser("uninstall")
+    return p
+
+
+def main():
+    p = parser()
+    args, rest = p.parse_known_args()
+    if args.action != "launch" and rest:
+        p.error("unexpected arguments: " + " ".join(rest))
+    if rest and rest[0] == "--":
+        rest = rest[1:]
+    require_user()
+    if platform.machine() != "x86_64":
+        raise FixError("Only x86-64 Linux is supported.")
+    if args.action == "install":
+        configured(args, BIN, install_binary=True)
+    elif args.action == "configure":
+        configured(args, executable_path())
+    elif args.action == "launch":
+        launch(args, rest)
+    elif args.action == "diagnose":
+        diagnose(args)
+    else:
+        uninstall()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (FixError, OSError) as e:
+        print("Unreal Fab fix:", e, file=sys.stderr)
+        sys.exit(1)
